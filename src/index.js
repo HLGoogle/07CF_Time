@@ -6,6 +6,8 @@ const DEFAULT_CONFIG = {
   ref: "main",
 };
 
+const MAX_HISTORY = 200;
+
 function getBeijingNow() {
   const now = new Date(Date.now() + 8 * 3600 * 1000);
   return {
@@ -17,8 +19,10 @@ function getBeijingNow() {
 
 async function triggerGithub(env, cfg, source) {
   const bj = getBeijingNow();
-  const wf = encodeURIComponent(cfg.workflow.trim());
-  const url = `https://api.github.com/repos/${cfg.repo.trim()}/actions/workflows/${wf}/dispatches`;
+  const repo = (cfg.repo || "").trim();
+  const workflow = (cfg.workflow || "").trim();
+  const wf = encodeURIComponent(workflow);
+  const url = `https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`;
 
   const res = await fetch(url, {
     method: "POST",
@@ -28,14 +32,20 @@ async function triggerGithub(env, cfg, source) {
       "User-Agent": "Cloudflare-Worker-Cron",
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ ref: cfg.ref.trim() || "main" }),
+    body: JSON.stringify({ ref: (cfg.ref || "main").trim() || "main" }),
   });
 
   const ok = res.ok;
-  const detail = ok ? "触发成功 (HTTP " + res.status + ")" : `失败 (${res.status}): ${await res.text()}`;
-  const status = { time: bj.full, source, ok, detail };
-  await env.KV.put("last_status", JSON.stringify(status));
-  return status;
+  const detail = ok
+    ? "触发成功 (HTTP " + res.status + ")"
+    : "失败 (" + res.status + "): " + (await res.text());
+
+  const record = { time: bj.full, repo, workflow, source, ok, detail };
+  const history = (await env.KV.get("history", "json")) || [];
+  history.unshift(record);
+  if (history.length > MAX_HISTORY) history.length = MAX_HISTORY;
+  await env.KV.put("history", JSON.stringify(history));
+  return record;
 }
 
 function renderHTML() {
@@ -47,7 +57,7 @@ function renderHTML() {
   <title>CF 定时任务控制台</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
-    .card { max-width: 520px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 24px; box-shadow: 0 10px 25px rgba(0,0,0,.3); }
+    .card { max-width: 540px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 24px; box-shadow: 0 10px 25px rgba(0,0,0,.3); }
     h2 { margin-top: 0; font-size: 20px; }
     label { display: block; font-size: 13px; color: #94a3b8; margin: 12px 0 6px; }
     input[type=text], input[type=password], input[type=time] {
@@ -57,11 +67,18 @@ function renderHTML() {
     .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
     button { cursor: pointer; border: none; border-radius: 8px; padding: 10px 16px; font-size: 14px; font-weight: 600; }
     .btn-primary { background: #3b82f6; color: #fff; }
-    .btn-green { background: #10b981; color: #fff; width: 100%; margin-top: 16px; }
+    .btn-green { background: #10b981; color: #fff; width: 100%; margin-top: 12px; }
     .btn-red { background: #ef4444; color: #fff; padding: 6px 10px; font-size: 12px; }
     .btn-gray { background: #475569; color: #fff; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
     .tag { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 8px 12px; border-radius: 8px; margin-top: 6px; }
-    .status { margin-top: 16px; padding: 12px; border-radius: 8px; background: #0f172a; font-size: 13px; line-height: 1.6; }
+    .hist-head { display: flex; justify-content: space-between; align-items: center; margin-top: 20px; margin-bottom: 8px; font-size: 13px; color: #94a3b8; }
+    .hist-box { max-height: 300px; overflow-y: auto; background: #0f172a; border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+    .hist-item { padding: 8px 0; border-bottom: 1px solid #1e293b; line-height: 1.5; }
+    .hist-item:last-child { border-bottom: none; }
+    .ok { color: #34d399; }
+    .err { color: #f87171; }
+    .muted { color: #64748b; font-size: 12px; }
     .hide { display: none; }
   </style>
 </head>
@@ -99,7 +116,14 @@ function renderHTML() {
       <button class="btn-primary" style="width:100%;margin-top:16px" onclick="saveConfig()">保存设置</button>
       <button class="btn-green" onclick="runNow()">立即手动启动一次</button>
 
-      <div class="status" id="statusBox">加载状态中...</div>
+      <div class="hist-head">
+        <span id="histCount">运行记录（最近 200 条）</span>
+        <div class="row" style="margin-top:0">
+          <button class="btn-gray btn-sm" onclick="load()">刷新</button>
+          <button class="btn-red btn-sm" onclick="clearHistory()">清除记录</button>
+        </div>
+      </div>
+      <div class="hist-box" id="histBox">加载中...</div>
     </div>
   </div>
 
@@ -130,7 +154,7 @@ function renderHTML() {
     function renderTimes() {
       const box = document.getElementById("timeList");
       box.innerHTML = times.map((t, i) =>
-        \`<div class="tag"><span>\${t}</span><button class="btn-red" onclick="delTime(\${i})">删除</button></div>\`
+        '<div class="tag"><span>' + t + '</span><button class="btn-red" onclick="delTime(' + i + ')">删除</button></div>'
       ).join("");
     }
 
@@ -140,6 +164,21 @@ function renderHTML() {
     }
 
     function delTime(i) { times.splice(i, 1); renderTimes(); }
+
+    function renderHistory(list) {
+      document.getElementById("histCount").innerText = "运行记录（共 " + list.length + " / 200 条）";
+      const box = document.getElementById("histBox");
+      if (!list.length) {
+        box.innerHTML = '<div class="muted" style="padding:8px 0">暂无执行记录</div>';
+        return;
+      }
+      box.innerHTML = list.map((s) => {
+        const tag = s.source === "manual" ? "手动" : "自动";
+        const cls = s.ok ? "ok" : "err";
+        const target = s.repo ? (' <span class="muted">[' + s.repo + ']</span>') : "";
+        return '<div class="hist-item"><div>' + s.time + '（' + tag + '）' + target + '</div><div class="' + cls + '">' + s.detail + '</div></div>';
+      }).join("");
+    }
 
     async function load() {
       try {
@@ -152,10 +191,7 @@ function renderHTML() {
         document.getElementById("ref").value = data.config.ref;
         times = data.config.times || [];
         renderTimes();
-        const s = data.last_status;
-        document.getElementById("statusBox").innerHTML = s
-          ? \`最近执行：\${s.time}（\${s.source === "manual" ? "手动" : "自动"}）<br/>结果：\${s.detail}\`
-          : "暂无执行记录";
+        renderHistory(data.history || []);
       } catch (e) { alert(e.message); }
     }
 
@@ -173,8 +209,14 @@ function renderHTML() {
     }
 
     async function runNow() {
-      document.getElementById("statusBox").innerText = "正在触发...";
+      document.getElementById("histBox").innerHTML = '<div class="muted" style="padding:8px 0">正在触发...</div>';
       await api("/api/trigger", "POST");
+      await load();
+    }
+
+    async function clearHistory() {
+      if (!confirm("确定要清除所有历史记录吗？")) return;
+      await api("/api/clear", "POST");
       await load();
     }
 
@@ -198,8 +240,8 @@ export default {
 
     if (url.pathname === "/api/status" && request.method === "GET") {
       const config = (await env.KV.get("config", "json")) || DEFAULT_CONFIG;
-      const last_status = await env.KV.get("last_status", "json");
-      return Response.json({ config, last_status });
+      const history = (await env.KV.get("history", "json")) || [];
+      return Response.json({ config, history });
     }
 
     if (url.pathname === "/api/config" && request.method === "POST") {
@@ -212,6 +254,11 @@ export default {
       const config = (await env.KV.get("config", "json")) || DEFAULT_CONFIG;
       const status = await triggerGithub(env, config, "manual");
       return Response.json(status);
+    }
+
+    if (url.pathname === "/api/clear" && request.method === "POST") {
+      await env.KV.put("history", "[]");
+      return Response.json({ ok: true });
     }
 
     return new Response("Not Found", { status: 404 });
