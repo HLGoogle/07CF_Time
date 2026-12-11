@@ -1,0 +1,14 @@
+name: CF定时触发测试
+
+on:
+  workflow_dispatch:
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 打印当前触发时间
+        run: echo "Cloudflare 准时触发成功，当前北京时间：$(date '+%Y-%m-%d %H:%M:%S')"
